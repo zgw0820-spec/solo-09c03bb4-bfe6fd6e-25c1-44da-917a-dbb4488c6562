@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from .calibration import CalibrationError, CalibrationManager, SimulatedFault
-from .ledger import ActivationLedger, chunk_rows_for
+from .ledger import SharedActivationQuota, chunk_rows_for
 from .model import (
     EPS,
     FEATURE_DIM,
@@ -26,7 +26,10 @@ MAX_ACTIVATION_ROWS = int(os.environ.get("MAX_ACTIVATION_ROWS", "1024"))
 TEMP_DIR = Path(os.environ.get("TEMP_DIR", "/tmp/bn_calib_tmp"))
 
 store = StatsStore()
-manager = CalibrationManager(store, TEMP_DIR, MAX_ACTIVATION_ROWS)
+# One process-wide quota: calibration uploads, finalize and /infer all draw
+# activation blocks from the same MAX_ACTIVATION_ROWS cap.
+quota = SharedActivationQuota(MAX_ACTIVATION_ROWS)
+manager = CalibrationManager(store, TEMP_DIR, MAX_ACTIVATION_ROWS, quota)
 
 app = FastAPI(
     title="BN recalibration service",
@@ -72,6 +75,8 @@ def model_info() -> dict:
         "eps": EPS,
         "max_activation_rows": MAX_ACTIVATION_ROWS,
         "chunk_rows": chunk_rows_for(MAX_ACTIVATION_ROWS),
+        # Shared usage of the single process-wide activation quota.
+        "shared_activation": quota.usage(),
         "bn1": {"mean": stats.mean1.tolist(), "var": stats.var1.tolist()},
         "bn2": {"mean": stats.mean2.tolist(), "var": stats.var2.tolist()},
     }
@@ -81,17 +86,20 @@ def model_info() -> dict:
 def infer(req: InferRequest) -> dict:
     _check_dims(req.features)
     # Snapshot first: a calibration round committing mid-request never
-    # makes one response mix two versions.
+    # makes one response mix two versions. The snapshot (and the chunks
+    # already admitted) are ours for the whole request even if the commit
+    # lands while we are still computing.
     version, stats = store.snapshot()
     n = len(req.features)
     chunk = chunk_rows_for(MAX_ACTIVATION_ROWS)
-    ledger = ActivationLedger(MAX_ACTIVATION_ROWS)
     logits_blocks = []
-    for s in range(0, n, chunk):
-        e = min(s + chunk, n)
-        r = e - s
-        # input block + bn1-out + bn2-out: 3 activation blocks at most.
-        with ledger.held(3 * r):
+    s = 0
+    while s < n:
+        # input block + bn1-out + bn2-out: 3 activation blocks at most,
+        # drawn from the same process-wide quota as calibration. Under
+        # contention fewer rows may be granted; loop on that.
+        with quota.block(3, min(chunk, n - s)) as r:
+            e = s + r
             xb = np.asarray(req.features[s:e], dtype=np.float64)
             if not np.isfinite(xb).all():
                 raise HTTPException(400, "non-finite feature value")
@@ -99,6 +107,7 @@ def infer(req: InferRequest) -> dict:
             z = bn2_block(h, stats)
             logits_blocks.append(z @ HEAD_W + HEAD_B)  # (r, N_CLASSES) output
             del xb, h, z
+        s = e
     logits = np.concatenate(logits_blocks, axis=0)
     return {
         "version": version,

@@ -3,7 +3,9 @@
 
 Runs the FastAPI app in-process via TestClient with a small activation
 quota so chunking and spilling are exercised, and cross-checks every
-committed statistic against a brute-force NumPy computation.
+committed statistic against a brute-force NumPy computation. Also covers
+the process-wide shared quota: solo chunk size, contention grants, waiting,
+release on errors, and admission-time stats for in-flight inference.
 
 Run from the repo root:  python3 tests/selftest.py
 """
@@ -11,6 +13,7 @@ Run from the repo root:  python3 tests/selftest.py
 import os
 import sys
 import tempfile
+import time
 
 # Configure the app BEFORE importing it (env is read at import time).
 os.environ["MAX_ACTIVATION_ROWS"] = "50"
@@ -163,6 +166,130 @@ sid3 = r.json()["session_id"]
 client.post(f"/calibration/{sid3}/batches", json={"features": make_batch(10, 4.0, 6)})
 r = client.post(f"/calibration/{sid3}/finalize", json={})
 check("round 3 commits -> version 3", r.json()["version"] == 3)
+
+# --------------------------------------------------- shared activation quota
+from app.ledger import SharedActivationQuota  # noqa: E402
+
+info = client.get("/model").json()
+check("/model exposes shared usage current/peak",
+      info["shared_activation"]["max_rows"] == MAX_ROWS
+      and info["shared_activation"]["current_rows"] == 0
+      and 0 < info["shared_activation"]["peak_rows"] <= MAX_ROWS)
+check("solo inference peak = 3 blocks of full chunk",
+      info["shared_activation"]["peak_rows"] == 3 * CHUNK)
+
+# Two sides on the same cap: the one that runs first takes its full block,
+# the other still gets a smaller block instead of failing or waiting.
+q = SharedActivationQuota(MAX_ROWS)
+r0 = q.acquire(3, CHUNK)
+check("solo admission grants the original chunk", r0 == CHUNK)
+r1 = q.acquire(3, CHUNK)
+check("contended admission grants a smaller block", 1 <= r1 < CHUNK)
+check("contended grant leaves no more than the cap",
+      q.current_rows <= MAX_ROWS)
+q.release(3, r1)
+q.release(3, r0)
+check("release returns everything", q.current_rows == 0)
+
+# Not even one row left: the second side must wait for a release.
+q = SharedActivationQuota(20)  # 3-block work: 6 rows hold all 18 rows
+held = q.acquire(3, 6)
+held_rows = 3 * held
+waiter_done = []
+
+def _wait_for_quota():
+    got = q.acquire(3, CHUNK)
+    waiter_done.append(got)
+    q.release(3, got)
+
+import threading  # noqa: E402
+
+t = threading.Thread(target=_wait_for_quota)
+t.start()
+time.sleep(0.05)
+check("no-row side waits instead of over-committing",
+      waiter_done == [] and q.current_rows == held_rows)
+q.release(3, held)
+t.join(timeout=2)
+check("waiting side is served as soon as a release lands",
+      waiter_done and q.current_rows == 0)
+check("waits are counted for observability", q.usage()["waits"] >= 1)
+
+# Inference while calibration finalizes (concurrent HTTP clients).
+r = client.post("/calibration/start")
+sid5 = r.json()["session_id"]
+r = client.post(f"/calibration/{sid5}/batches", json={"features": make_batch(200, 5.0, 8)})
+check("large batch upload with contention-safe chunking -> 200", r.status_code == 200)
+r = client.get("/model")
+check("/model shows no leaked rows after upload",
+      r.json()["shared_activation"]["current_rows"] == 0)
+r = client.post(f"/calibration/{sid5}/finalize", json={})
+check("round 4 commits -> version 4", r.json()["version"] == 4)
+r = client.get("/model")
+check("/model shows no leaked rows after finalize",
+      r.json()["shared_activation"]["current_rows"] == 0)
+check("/model peak never exceeded the cap",
+      r.json()["shared_activation"]["peak_rows"] <= MAX_ROWS)
+r = client.post("/infer", json={"features": make_batch(30, 5.0, 9)})
+check("inference works after contended calibration", r.status_code == 200)
+
+# Error releases quota too: bad input must not leak rows.
+r = client.post("/infer", json={"features": [[1.0] * 7]})
+check("infer wrong dim released its quota", client.get("/model").json()
+      ["shared_activation"]["current_rows"] == 0)
+r = client.post(
+    "/infer",
+    content='{"features": [[NaN, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]]}',
+    headers={"Content-Type": "application/json"},
+)
+check("infer non-finite -> 400 and releases its quota",
+      r.status_code == 400
+      and client.get("/model").json()["shared_activation"]["current_rows"] == 0)
+
+# An inference admitted before a commit keeps its admission-time snapshot:
+# delay its first chunk until after a calibration commit lands.
+from contextlib import contextmanager  # noqa: E402
+
+import app.main as app_main  # noqa: E402
+
+quota = app_main.quota
+orig_block = quota.block
+delay = {"used": False}
+
+
+@contextmanager
+def delayed_block(factor, desired):
+    if not delay["used"]:
+        delay["used"] = True
+        time.sleep(0.2)
+    with orig_block(factor, desired) as rows:
+        yield rows
+
+
+probe_v = client.post("/infer", json={"features": probe}).json()
+quota.block = delayed_block
+inflight = {}
+t = threading.Thread(
+    target=lambda: inflight.update(
+        body=client.post("/infer", json={"features": probe}).json()
+    )
+)
+t.start()
+time.sleep(0.05)  # the request has snapshotted version 4 and is paused
+r = client.post("/calibration/start")
+sid6 = r.json()["session_id"]
+client.post(f"/calibration/{sid6}/batches", json={"features": make_batch(20, 7.0, 10)})
+r = client.post(f"/calibration/{sid6}/finalize", json={})
+check("commit lands while inference is in flight", r.json()["version"] == 5)
+t.join(timeout=3)
+quota.block = orig_block
+check("in-flight inference still reports its admission-time version",
+      inflight["body"]["version"] == 4)
+check("in-flight logits match the pre-commit response",
+      np.allclose(inflight["body"]["logits"], probe_v["logits"]))
+r = client.post("/infer", json={"features": probe})
+check("next inference picks up the committed version",
+      r.json()["version"] == 5)
 
 # ------------------------------------------------------------- input validation
 r = client.post("/calibration/start")

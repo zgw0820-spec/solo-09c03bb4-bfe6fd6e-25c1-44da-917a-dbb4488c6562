@@ -3,19 +3,30 @@
 Flow of one calibration round:
 
 1. ``add_batch`` (possibly many times): the batch is written to a temp
-   ``.npy`` file slice by slice (never materializing more than
-   ``chunk_rows`` of NumPy activation at once), then pass 1 accumulates
-   per-channel sum and sum-of-squares of the raw features by reading the
-   file back in chunks.
+   ``.npy`` file slice by slice (never materializing more than the granted
+   activation block at once), then pass 1 accumulates per-channel sum and
+   sum-of-squares of the raw features by reading the file back in chunks.
 2. ``finalize``: layer-1 mean / population variance are derived from the
    accumulators. Pass 2 then re-reads every spilled batch, computes the
    BN1 forward transform *with the new layer-1 statistics* + ReLU in
    chunks, and accumulates layer-2 statistics from that. Both layers are
    committed to the StatsStore together, exactly once, at the very end.
 
+Every activation block is reserved from the process-wide
+``SharedActivationQuota`` (the same cap ``/infer`` uses). Under contention a
+block may be granted fewer than ``chunk_rows`` rows; loops advance by the
+granted count, so both sides keep making progress on small blocks. When only
+calibration is running it gets the full original chunk size.
+
 If anything fails before the commit (including the demo fault injection
 after layer-1 statistics are done), nothing is committed and inference
 keeps serving the previous version.
+
+It is safe for inference to run concurrently with calibration: all shared
+state (quota accounting, spilled files) is guarded per session, and each
+inference request snapshots its ``(version, stats)`` pair up front. A
+request that is admitted before a commit keeps serving the statistics it
+was admitted with, even if the commit lands while it is still computing.
 """
 
 from __future__ import annotations
@@ -24,11 +35,12 @@ import os
 import shutil
 import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 
-from .ledger import ActivationLedger, chunk_rows_for
+from .ledger import SharedActivationQuota, chunk_rows_for
 from .model import BETA1, EPS, FEATURE_DIM, GAMMA1, BNStats, StatsStore
 
 
@@ -41,11 +53,16 @@ class SimulatedFault(CalibrationError):
 
 
 class CalibrationSession:
-    def __init__(self, temp_root: Path, max_rows: int) -> None:
+    def __init__(
+        self, temp_root: Path, max_rows: int, quota: SharedActivationQuota
+    ) -> None:
         self.id = uuid.uuid4().hex[:12]
         self.max_rows = max_rows
         self.chunk_rows = chunk_rows_for(max_rows)
-        self.ledger = ActivationLedger(max_rows)
+        # Process-wide quota, shared with inference and other calibration
+        # work. Chunk size is per-side maximum; contention may grant less.
+        self.quota = quota
+        self.peak_rows = 0
         self.dir = temp_root / self.id
         self.dir.mkdir(parents=True, exist_ok=False)
         self.state = "open"  # open -> finalizing -> committed | failed | aborted
@@ -82,25 +99,40 @@ class CalibrationSession:
             self.n_rows += n
             self.n_batches += 1
 
+    @contextmanager
+    def _hold(self, factor: int, desired_rows: int):
+        """Reserve an activation block from the shared process-wide quota.
+
+        The granted row count is returned by the context manager; it is
+        usually ``desired_rows`` but can be smaller while inference or the
+        other side of calibration is using the same cap.
+        """
+        with self.quota.block(factor, desired_rows) as rows:
+            self.peak_rows = max(self.peak_rows, factor * rows)
+            yield rows
+
     def _spill(self, path: Path, features: list[list[float]], n: int) -> None:
         """Write the batch to a temp .npy file slice by slice.
 
         The whole batch may be far larger than the activation quota, so we
         convert and write at most ``chunk_rows`` rows at a time; only those
-        slices exist as NumPy activations in memory.
+        slices exist as NumPy activations in memory. Under contention the
+        shared quota may grant fewer rows, so we advance by what we got.
         """
         mm = np.lib.format.open_memmap(
             path, mode="w+", dtype=np.float64, shape=(n, FEATURE_DIM)
         )
         try:
-            for s in range(0, n, self.chunk_rows):
-                e = min(s + self.chunk_rows, n)
-                with self.ledger.held(e - s):
+            s = 0
+            while s < n:
+                with self._hold(1, min(self.chunk_rows, n - s)) as rows:
+                    e = s + rows
                     block = np.asarray(features[s:e], dtype=np.float64)
                     if not np.isfinite(block).all():
                         raise CalibrationError("non-finite feature value")
                     mm[s:e] = block
                     del block
+                s = e
             mm.flush()
         finally:
             del mm
@@ -109,16 +141,17 @@ class CalibrationSession:
         """Pass 1: streaming sum / sum-of-squares of the raw features."""
         src = np.load(path, mmap_mode="r")
         try:
-            for s in range(0, src.shape[0], self.chunk_rows):
-                e = min(s + self.chunk_rows, src.shape[0])
-                r = e - s
-                # chunk + squared temporary: 2 activation blocks in memory.
-                with self.ledger.held(2 * r):
+            s = 0
+            while s < src.shape[0]:
+                with self._hold(2, min(self.chunk_rows, src.shape[0] - s)) as rows:
+                    e = s + rows
+                    # chunk + squared temporary: 2 activation blocks.
                     chunk = np.asarray(src[s:e])
                     self._sum1 += chunk.sum(axis=0)
                     sq = chunk * chunk  # temp activation block, counts too
                     self._sumsq1 += sq.sum(axis=0)
                     del chunk, sq
+                s = e
         finally:
             del src
 
@@ -160,7 +193,7 @@ class CalibrationSession:
             "total_rows": self.n_rows,
             "layer1": {"mean": mean1.tolist(), "var": var1.tolist()},
             "layer2": {"mean": mean2.tolist(), "var": var2.tolist()},
-            "peak_activation_rows": self.ledger.peak,
+            "peak_activation_rows": self.peak_rows,
             "layer1_computed_rows": self.layer1_computed_rows,
             "temp_file_bytes": self.temp_file_bytes,
         }
@@ -183,11 +216,13 @@ class CalibrationSession:
             path = self.dir / f"batch_{idx:05d}.npy"
             src = np.load(path, mmap_mode="r")
             try:
-                for s in range(0, src.shape[0], self.chunk_rows):
-                    e = min(s + self.chunk_rows, src.shape[0])
-                    r = e - s
-                    # chunk + bn1-out + squared temp: 3 blocks in memory.
-                    with self.ledger.held(3 * r):
+                s = 0
+                while s < src.shape[0]:
+                    with self._hold(
+                        3, min(self.chunk_rows, src.shape[0] - s)
+                    ) as rows:
+                        e = s + rows
+                        # chunk + bn1-out + squared temp: 3 blocks in memory.
                         chunk = np.asarray(src[s:e])
                         t = np.empty_like(chunk)
                         np.subtract(chunk, mean1, out=t)
@@ -195,11 +230,12 @@ class CalibrationSession:
                         t *= GAMMA1
                         t += BETA1
                         np.maximum(t, 0.0, out=t)  # ReLU between the BNs
-                        self.layer1_computed_rows += r
+                        self.layer1_computed_rows += rows
                         sum2 += t.sum(axis=0)
                         sq = t * t  # temp activation block, counts too
                         sumsq2 += sq.sum(axis=0)
                         del chunk, t, sq
+                    s = e
             finally:
                 del src
         mean2 = sum2 / self.n_rows
@@ -227,7 +263,7 @@ class CalibrationSession:
             "batches": self.n_batches,
             "rows": self.n_rows,
             "temp_file_bytes": self.temp_file_bytes,
-            "peak_activation_rows": self.ledger.peak,
+            "peak_activation_rows": self.peak_rows,
             "layer1_computed_rows": self.layer1_computed_rows,
             "chunk_rows": self.chunk_rows,
             "max_activation_rows": self.max_rows,
@@ -237,10 +273,17 @@ class CalibrationSession:
 class CalibrationManager:
     """Owns the (single) active calibration session plus recent history."""
 
-    def __init__(self, store: StatsStore, temp_root: Path, max_rows: int) -> None:
+    def __init__(
+        self,
+        store: StatsStore,
+        temp_root: Path,
+        max_rows: int,
+        quota: SharedActivationQuota,
+    ) -> None:
         self.store = store
         self.temp_root = temp_root
         self.max_rows = max_rows
+        self.quota = quota
         self.temp_root.mkdir(parents=True, exist_ok=True)
         self._active: CalibrationSession | None = None
         self._history: dict[str, CalibrationSession] = {}
@@ -252,7 +295,7 @@ class CalibrationManager:
                 raise CalibrationError(
                     f"calibration session {self._active.id} is already active"
                 )
-            session = CalibrationSession(self.temp_root, self.max_rows)
+            session = CalibrationSession(self.temp_root, self.max_rows, self.quota)
             self._active = session
             return session
 
