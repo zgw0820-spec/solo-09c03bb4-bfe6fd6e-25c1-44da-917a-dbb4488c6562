@@ -1,0 +1,19 @@
+name: bn-recalibration
+
+services:
+  api:
+    build: .
+    image: bn-recalibration:latest
+    ports:
+      - "8000:8000"
+    environment:
+      # Deliberately small so the demo exercises chunked computation and
+      # temp-file spilling even with modest batches (chunk_rows = (64-8)//3 = 18).
+      MAX_ACTIVATION_ROWS: "64"
+      TEMP_DIR: /data/tmp
+    volumes:
+      - calib_tmp:/data/tmp
+    restart: unless-stopped
+
+volumes:
+  calib_tmp:
